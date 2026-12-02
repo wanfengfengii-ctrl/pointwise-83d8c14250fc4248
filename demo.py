@@ -63,6 +63,99 @@ def claim_card(claim):
     return [card['text'], card['source']['sheet_id'], card['source']['occurrence_id']]
 
 
+def bag_demo():
+    """实际办理雨损封袋：具名保留口径下的登记、待领、补证与实交。"""
+    import bag_fixture
+
+    with TemporaryDirectory(prefix='print-desk-rain-') as directory:
+        desk = build_service(directory, clock=lambda: '2026-06-02T09:00:00Z')
+        with running_service(desk) as url:
+            bag_fixture.seed_pair(url)
+            # 登记前先具名申请 S1，保留口径必须为它留住所有候选袋。
+            early = at_desk(url, '/claims', {'claim_id': 'N1', 'sheet_id': 'S1'})
+            registration = at_desk(url, '/bag-groups', {
+                'group_id': 'G1', 'sheet_ids': ['S1', 'S2'], 'bag_ids': ['P', 'Q'],
+            })
+            group_before = at_desk(url, '/bag-groups/G1')
+            status, bag_waiting = request_json(url, 'POST', '/bag-claims', {
+                'claim_id': 'B1', 'bag_id': 'P',
+            })
+            # 旧逐联收件被挡住，且不留下拒收账。
+            blocked_status, blocked = request_json(url, 'POST', '/receipts', {
+                'receipt_id': 'I-blocked', 'occurrence_id': 'art-1',
+                'sheet_id': 'S1', 'kind': 'art',
+            })
+            rejections = at_desk(url, '/rejections')
+            # 袋内 card-2 核实 P：P 属 S1，Q 属 S2。
+            proof = at_desk(url, '/bag-proofs', {
+                'proof_id': 'E1', 'bag_id': 'P', 'occurrence_id': 'card-2',
+            })
+            # Q 与 S1 的具名待领无关，可先交；P 仍保留到具名兑现。
+            q_status, q_claim = request_json(url, 'POST', '/bag-claims', {
+                'claim_id': 'B2', 'bag_id': 'Q',
+            })
+            named = at_desk(url, '/claims', {'claim_id': 'N1', 'sheet_id': 'S1'})
+            group_after = at_desk(url, '/bag-groups/G1')
+            # 补证不改原执：B1 同参 POST 续办，查回具名入口的同一次实交。
+            b1_status, b1_after = request_json(url, 'POST', '/bag-claims', {
+                'claim_id': 'B1', 'bag_id': 'P',
+            })
+            frozen_origin = named['receipt']['package']['origin_at_issue']
+
+    expected = {
+        'policy': 'protect_named',
+        'early_state': 'waiting',
+        'bag_waiting_status': 202,
+        'intake_block': (409, 'bag_group_intake_blocked'),
+        'rejections': 0,
+        'attribution': {'P': 'S1', 'Q': 'S2'},
+        'q_status': 200,
+        'named_bag': 'P',
+        'named_first_claim': 'N1',
+        'frozen_candidates': ['S1'],
+        'b1_status': 200,
+        'b1_state': 'already_delivered',
+        'deliveries': {'P': 'PB-P', 'Q': 'PB-Q'},
+    }
+    actual = {
+        'policy': group_before['policy'],
+        'early_state': early['state'],
+        'bag_waiting_status': status,
+        'intake_block': (blocked_status, blocked['error']),
+        'rejections': len(rejections['rejections']),
+        'attribution': {
+            bag_id: attribution['sheet_id']
+            for bag_id, attribution in proof['attributions'].items()
+        },
+        'q_status': q_status,
+        'named_bag': named['bag_id'],
+        'named_first_claim': named['receipt']['first_claim_id'],
+        'frozen_candidates': frozen_origin['candidate_sheet_ids'],
+        'b1_status': b1_status,
+        'b1_state': b1_after['state'],
+        'deliveries': {
+            bag_id: item['receipt_id']
+            for bag_id, item in group_after['bags'].items()
+            if item['receipt_id'] is not None
+        },
+    }
+    if actual != expected:
+        raise RuntimeError(f'unexpected rain bag demonstration: {actual}')
+    print('POINTWISE_SCENARIO ' + json.dumps({
+        'case_id': 'RAIN1',
+        'input': {
+            'registration': registration,
+            'named_claim': {'claim_id': 'N1', 'sheet_id': 'S1'},
+            'proof': {'proof_id': 'E1', 'bag_id': 'P', 'occurrence_id': 'card-2'},
+        },
+        'expected': expected,
+        'actual': actual,
+        'code_paths': ['fulfilment/bags.py', 'fulfilment/service.py', 'receiving/intake.py'],
+        'oracle': '登记前具名待领保留两袋；card-2 核实 P 属 S1，Q 先交，P 由具名入口首交，每袋一次。',
+    }, ensure_ascii=False))
+    return 0
+
+
 def main():
     sample = json.loads(Path(__file__).with_name('sample.json').read_text(encoding='utf-8'))
     first_request = {'claim_id': 'Q1', 'sheet_id': 'S1'}
@@ -107,6 +200,7 @@ def main():
         'code_paths': ['proof/layout.py', 'cutter/outlets.py', 'receiving/intake.py', 'fulfilment/receipts.py'],
         'oracle': '按样例登记手工核对。来源口顺次交 S2 再交 S1，S1 首次申请时仅收到作品。',
     }, ensure_ascii=False))
+    bag_demo()
     return 0
 
 

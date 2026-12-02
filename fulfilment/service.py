@@ -15,6 +15,7 @@ from cutter.fixture import PaperFixture
 from cutter.journal import CutJournal
 from cutter.outcomes import PieceEvidence, read_cut_status, resolve_output
 from desk_common import Database, DeskError, fields, identifier, integer_mm, piece_kind
+from fulfilment.bags import BagDesk
 from fulfilment.history import read_claim
 from fulfilment.receipts import issue_or_replay
 from fulfilment.register import ClaimRequest, IssueRegister
@@ -76,6 +77,10 @@ class Workbench:
         self.cuts = CutService(self.jobs, self.fixture, self.journal)
         self.ledger = IntakeLedger()
         self.register = IssueRegister(self.counter)
+        self.bags = BagDesk(
+            self.counter, self.production, self.sheets, self.jobs,
+            self.releases, self.journal, self.clock,
+        )
         self.faults = CommitFaults()
 
     def initialize(self):
@@ -86,6 +91,7 @@ class Workbench:
         with self.counter.session(write=True) as connection:
             self.ledger.initialize(connection)
             self.register.initialize(connection)
+            self.bags.initialize(connection)
 
     def _job_view(self, connection, job_id):
         feed = plan_feed(connection, self.jobs, job_id)
@@ -161,6 +167,7 @@ class Workbench:
         data = fields(body, (*names, 'kind'))
         request = IntakeRequest(**_ids(data, *names), kind=piece_kind(data['kind']))
         with self.counter.session(write=True) as connection:
+            self.bags.ensure_intake_allowed(connection, request.sheet_id)
             result = accept_piece(connection, self.ledger, request, self._lookup_output)
             self.faults.hit('intake', request.receipt_id, 'before_commit')
         self.faults.hit('intake', request.receipt_id, 'after_commit')
@@ -172,11 +179,35 @@ class Workbench:
     def _claim(self, body):
         names = ('claim_id', 'sheet_id')
         request = ClaimRequest(**_ids(fields(body, names), *names))
+        bag_result = self.bags.handle_named_claim(
+            request,
+            lambda phase: self.faults.hit('claim', request.claim_id, phase),
+        )
+        if bag_result is not None:
+            return 200, bag_result
         result = issue_or_replay(
             self.register, self.ledger, request, self._production_source, self.clock,
             lambda phase: self.faults.hit('claim', request.claim_id, phase),
         )
         return 200, asdict(result)
+
+    def _bag_group(self, body):
+        result = self.bags.register_group(
+            body, lambda phase: self.faults.hit('bag_group', body.get('group_id'), phase)
+        )
+        return 200, result
+
+    def _bag_proof(self, body):
+        result = self.bags.add_proof(
+            body, lambda phase: self.faults.hit('bag_proof', body.get('proof_id'), phase)
+        )
+        return 200, result
+
+    def _bag_claim(self, body):
+        status, result = self.bags.bag_claim(
+            body, lambda phase: self.faults.hit('bag_claim', body.get('claim_id'), phase)
+        )
+        return status, result
 
     def post(self, path, body):
         routes = {
@@ -187,6 +218,9 @@ class Workbench:
             '/fixture/advance': self._advance,
             '/receipts': self._receive,
             '/claims': self._claim,
+            '/bag-groups': self._bag_group,
+            '/bag-proofs': self._bag_proof,
+            '/bag-claims': self._bag_claim,
         }
         operation = routes.get(path)
         if operation is None:
@@ -214,6 +248,10 @@ class Workbench:
             return 200, {'rejections': [asdict(item) for item in rejections]}
         if len(parts) == 3 and parts[0] == 'sheets' and parts[2] == 'pending':
             return 200, self._pending(identifier(parts[1], 'sheet_id'))
+        if len(parts) == 2 and parts[0] == 'bag-groups':
+            return 200, self.bags.read_group(identifier(parts[1], 'group_id'))
+        if len(parts) == 2 and parts[0] == 'bag-claims':
+            return 200, self.bags.read_bag_claim(identifier(parts[1], 'claim_id'))
         if len(parts) != 2:
             raise DeskError('unknown_route', 404)
         route, key = parts
@@ -221,6 +259,14 @@ class Workbench:
             raise DeskError('unknown_route', 404)
         key = identifier(key, 'id')
         if route == 'claims':
+            with self.counter.session() as connection:
+                stored = self.register.find_claim(connection, key)
+            if stored is None:
+                raise DeskError('unknown_claim', 404)
+            request, _ = stored
+            bag_view = self.bags.read_named_claim(key, request.sheet_id)
+            if bag_view is not None:
+                return 200, bag_view
             return 200, asdict(read_claim(self.register, key))
         if route == 'receipts':
             with self.counter.session() as connection:
